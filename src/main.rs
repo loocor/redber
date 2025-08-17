@@ -1,9 +1,23 @@
-use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{ArgAction, Parser};
 use redb::{Database, ReadTransaction, TableHandle, MultimapTableHandle, ReadableTableMetadata, TableDefinition, ReadableTable};
+use std::io;
+use std::time::Duration;
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::execute;
+// ratatui types are used via fully-qualified paths in run_tui()
+mod util;
+use util::fmt_bytes;
+use util::ensure_file_exists;
+mod app;
+use app::{AppState, InputMode, Overlay, Focus, ViewerState};
+mod data;
+use data::reload_tables;
+mod ui;
+use ui::{draw_ui, handle_picker_input, init_file_picker};
 
 /// Minimal redb viewer (read-only)
 #[derive(Parser, Debug)]
@@ -24,17 +38,58 @@ struct Cli {
     /// Show bytes strictly as hex (do not attempt UTF-8)
     #[arg(long, action = ArgAction::SetTrue)]
     hex: bool,
+
+    /// Run in CLI mode (non-TUI). By default the app launches the TUI.
+    #[arg(long, action = ArgAction::SetTrue)]
+    cli: bool,
+
+    /// Force snapshot mode (copy DB to temp before reading)
+    #[arg(long, action = ArgAction::SetTrue)]
+    snapshot: bool,
 }
+
+// File picker and TUI drawing moved to ui/ module
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // Default to TUI unless --cli is provided
+    if !cli.cli {
+        return run_tui(&cli);
+    }
+
     ensure_file_exists(&cli.path)?;
-    let db = Database::open(&cli.path)
-        .with_context(|| format!("Failed to open redb file: {}", cli.path.display()))?;
-    let txn = db
-        .begin_read()
-        .context("Failed to begin read transaction")?;
+    // Try normal open; if --snapshot or open fails, copy to temp and open snapshot
+    let txn: ReadTransaction = if !cli.snapshot {
+        match Database::open(&cli.path) {
+            Ok(db) => db.begin_read().context("Failed to begin read transaction")?,
+            Err(_) => {
+                let tmpdir = std::env::temp_dir().join("redber_snapshots");
+                std::fs::create_dir_all(&tmpdir).ok();
+                let fname = cli.path.file_name().unwrap_or_default().to_string_lossy();
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let snap_path = tmpdir.join(format!("{}.snap-{}-{}.redb", fname, std::process::id(), stamp));
+                std::fs::copy(&cli.path, &snap_path).with_context(|| format!("Failed to copy snapshot to {}", snap_path.display()))?;
+                let db = Database::open(&snap_path).with_context(|| format!("Failed to open snapshot {}", snap_path.display()))?;
+                db.begin_read().context("Failed to begin read transaction (snapshot)")?
+            }
+        }
+    } else {
+        let tmpdir = std::env::temp_dir().join("redber_snapshots");
+        std::fs::create_dir_all(&tmpdir).ok();
+        let fname = cli.path.file_name().unwrap_or_default().to_string_lossy();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let snap_path = tmpdir.join(format!("{}.snap-{}-{}.redb", fname, std::process::id(), stamp));
+        std::fs::copy(&cli.path, &snap_path).with_context(|| format!("Failed to copy snapshot to {}", snap_path.display()))?;
+        let db = Database::open(&snap_path).with_context(|| format!("Failed to open snapshot {}", snap_path.display()))?;
+        db.begin_read().context("Failed to begin read transaction (snapshot)")?
+    };
 
     match cli.table {
         None => list_tables(&txn)?,
@@ -44,16 +99,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn ensure_file_exists(path: &PathBuf) -> Result<()> {
-    if !path.exists() {
-        bail!("File not found: {}", path.display());
-    }
-    let md = fs::metadata(path).with_context(|| format!("metadata: {}", path.display()))?;
-    if !md.is_file() {
-        bail!("Not a regular file: {}", path.display());
-    }
-    Ok(())
-}
+// ensure_file_exists moved to util.rs
 
 fn list_tables(txn: &ReadTransaction) -> Result<()> {
     println!("Tables:");
@@ -208,47 +254,209 @@ fn show_table(txn: &ReadTransaction, table: &str, limit: usize, hex_only: bool) 
     Ok(())
 }
 
-fn fmt_bytes(bytes: &[u8], hex_only: bool) -> String {
-    if bytes.is_empty() {
-        return "<empty>".to_string();
+// fmt_bytes and helpers moved to util.rs
+
+// ===== TUI (inline minimal) =====
+
+fn run_tui(cli: &Cli) -> Result<()> {
+    // Terminal setup
+    enable_raw_mode().context("enable_raw_mode")?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).context("enter alt screen")?;
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    let mut terminal = ratatui::Terminal::new(backend).context("terminal new")?;
+
+    // Initial state (path from CLI, can be changed by pressing 'o')
+    let mut state = AppState {
+        db_path: cli.path.clone(),
+        tables: Vec::new(),
+        selected: 0,
+        page: 0,
+        page_size: cli.limit.max(1),
+        hex_only: cli.hex,
+        status: String::from("Press 'o' to open DB path, arrows to navigate, PgUp/PgDn to page, 'h' hex, 'q' quit"),
+        input_mode: InputMode::Normal,
+        input_buffer: String::new(),
+        left_width_pct: 30,
+        overlay: Overlay::None,
+        picker: None,
+        snapshot_active: false,
+        snapshot_path: None,
+        snapshot_force: cli.snapshot,
+        focus: Focus::Tables,
+        row_selected: 0,
+        current_rows: Vec::new(),
+        viewer: None,
+    };
+
+    // Try load tables from initial path (ignore error, allow user to press 'o')
+    if let Err(e) = reload_tables(&mut state) {
+        state.status = format!("Open failed: {}. Press 'o' to choose a file.", e);
     }
 
-    if !hex_only {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            if is_mostly_printable(s) {
-                return format!("\"{}\"", escape_control(s));
+    // Main loop
+    let res = loop {
+        terminal.draw(|f| draw_ui(f, &mut state)).ok();
+
+        // Event handling
+        if event::poll(Duration::from_millis(200)).unwrap_or(false) {
+            match event::read() {
+                Ok(Event::Key(key)) => {
+                    if state.overlay != Overlay::None {
+                        match state.overlay {
+                            Overlay::FilePicker => {
+                                if let Err(e) = handle_picker_input(&mut state, key) { state.status = e.to_string(); }
+                            }
+                            Overlay::Viewer => {
+                                if let Err(e) = ui::handle_viewer_input(&mut state, key) { state.status = e.to_string(); }
+                            }
+                            Overlay::None => {}
+                        }
+                    } else if state.input_mode == InputMode::EditingPath {
+                        if let Err(e) = handle_path_input(&mut state, key) { state.status = e.to_string(); }
+                    } else {
+                        match handle_normal_input(&mut state, key) {
+                            Ok(quit) if quit => break Ok(()),
+                            Ok(_) => {},
+                            Err(e) => state.status = e.to_string(),
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+    };
+
+    // Restore terminal
+    disable_raw_mode().ok();
+    let mut stdout = io::stdout();
+    execute!(stdout, LeaveAlternateScreen).ok();
+    res
+}
+
+fn handle_normal_input(state: &mut AppState, key: crossterm::event::KeyEvent) -> Result<bool> {
+    match key.code {
+        KeyCode::Char('q') => return Ok(true),
+        KeyCode::Char('h') => {
+            state.hex_only = !state.hex_only;
+        }
+        KeyCode::Char('o') => {
+            // Open file picker overlay
+            init_file_picker(state)?;
+            state.overlay = Overlay::FilePicker;
+            state.status = String::from("File Picker: ↑/↓, Enter open, Backspace up, '.' toggle hidden, Esc cancel");
+        }
+        KeyCode::Tab => {
+            state.focus = match state.focus { Focus::Tables => Focus::Rows, Focus::Rows => Focus::Tables };
+        }
+        KeyCode::Up => {
+            match state.focus {
+                Focus::Tables => { if state.selected > 0 { state.selected -= 1; state.page = 0; state.row_selected = 0; } }
+                Focus::Rows => {
+                    if state.row_selected > 0 { state.row_selected -= 1; }
+                }
+            }
+        }
+        KeyCode::Down => {
+            match state.focus {
+                Focus::Tables => { if state.selected + 1 < state.tables.len() { state.selected += 1; state.page = 0; state.row_selected = 0; } }
+                Focus::Rows => {
+                    if let Some(t) = state.tables.get(state.selected) {
+                        let total = t.rows as usize;
+                        if total > 0 {
+                            let start = state.page * state.page_size;
+                            let remaining = total.saturating_sub(start);
+                            let page_count = remaining.min(state.page_size);
+                            if state.row_selected + 1 < page_count { state.row_selected += 1; }
+                        }
+                    }
+                }
+            }
+        }
+        KeyCode::PageUp => {
+            if state.page > 0 { state.page -= 1; state.row_selected = 0; }
+        }
+        KeyCode::PageDown => {
+            state.page = state.page.saturating_add(1);
+            if let Some(t) = state.tables.get(state.selected) {
+                let total = t.rows as usize;
+                if total > 0 {
+                    let last = (total + state.page_size - 1) / state.page_size - 1;
+                    if state.page > last { state.page = last; }
+                }
+            }
+            state.row_selected = 0;
+        }
+        KeyCode::Left => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                if state.left_width_pct > 15 { state.left_width_pct -= 5; }
+            } else {
+                // switch focus
+                state.focus = Focus::Tables;
+            }
+        }
+        KeyCode::Right => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                if state.left_width_pct < 85 { state.left_width_pct += 5; }
+            } else {
+                // switch focus
+                state.focus = Focus::Rows;
+            }
+        }
+        KeyCode::Enter => {
+            if state.focus == Focus::Rows {
+                // Load current page rows and open viewer for the selected row
+                if let Some(t) = state.tables.get(state.selected) {
+                    let res = data::read_rows_page(&state.db_path, state.snapshot_path.as_ref(), state.snapshot_force, &t.name, state.page * state.page_size, state.page_size);
+                    match res {
+                        Ok(rows) => {
+                            let total_on_page = rows.len();
+                            if total_on_page == 0 { return Ok(false); }
+                            let idx = state.row_selected.min(total_on_page.saturating_sub(1));
+                            let (kb, vb) = &rows[idx];
+                            let content = format!("Key:\n{}\n\nValue:\n{}", fmt_bytes(kb, state.hex_only), fmt_bytes(vb, state.hex_only));
+                            state.viewer = Some(ViewerState { title: format!("{} [{}]", t.name, state.page * state.page_size + idx), content, scroll: 0 });
+                            state.overlay = Overlay::Viewer;
+                        }
+                        Err(e) => { state.status = e.to_string(); }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
+    Ok(false)
+}
 
-    // fallback to hex
-    let h = hex::encode(bytes);
-    if bytes.len() > 64 {
-        format!("0x{}.. ({} bytes)", &h[..64], bytes.len())
-    } else {
-        format!("0x{} ({} bytes)", h, bytes.len())
+fn handle_path_input(state: &mut AppState, key: crossterm::event::KeyEvent) -> Result<()> {
+    match key.code {
+        KeyCode::Esc => {
+            state.input_mode = InputMode::Normal;
+            state.status = String::from("Canceled. Press 'o' to open another DB.");
+        }
+        KeyCode::Enter => {
+            let new_path = PathBuf::from(state.input_buffer.trim());
+            state.db_path = new_path;
+            match reload_tables(state) {
+                Ok(_) => {
+                    state.input_mode = InputMode::Normal;
+                    state.status = format!("Opened {}", state.db_path.display());
+                }
+                Err(e) => {
+                    state.status = format!("Open failed: {}", e);
+                }
+            }
+        }
+        KeyCode::Backspace => {
+            state.input_buffer.pop();
+        }
+        KeyCode::Char(c) => {
+            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+                state.input_buffer.push(c);
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
-fn is_mostly_printable(s: &str) -> bool {
-    let total = s.chars().count().max(1);
-    let printable = s
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
-        .count();
-    printable * 100 / total >= 90
-}
-
-fn escape_control(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| match c {
-            '\\' => Some("\\\\".to_string()),
-            '"' => Some("\\\"".to_string()),
-            '\n' => Some("\\n".to_string()),
-            '\r' => Some("\\r".to_string()),
-            '\t' => Some("\\t".to_string()),
-            c if c.is_control() => Some(format!("\\u{{{:x}}}", c as u32)),
-            c => Some(c.to_string()),
-        })
-        .collect()
-}
